@@ -13,21 +13,53 @@ import json
 import os
 import sys
 import threading
+import time
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 import requests
 
 
+def load_dotenv(path=".env"):
+    """从本地 .env 读取配置；不会覆盖已经存在的系统环境变量。"""
+    if not os.path.exists(path):
+        return
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+
+            # 去掉常见的引号包裹。
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+
+            os.environ.setdefault(key, value)
+
+
+load_dotenv()
+
 BASE = os.environ.get("XDOJ_BASE", "").rstrip("/")
 USER_ID = os.environ.get("XDOJ_USER_ID", "")
 COOKIE = os.environ.get("XDOJ_COOKIE", "")
 
+NOTIFY_ENABLED = os.environ.get("XDOJ_NOTIFY_ENABLED", "false").lower() == "true"
+NOTIFY_PROVIDER = os.environ.get("XDOJ_NOTIFY_PROVIDER", "serverchan").lower()
+NOTIFY_KEY = os.environ.get("XDOJ_NOTIFY_KEY", "")
+CHECK_INTERVAL = int(os.environ.get("XDOJ_CHECK_INTERVAL", "600"))
+DEADLINE_HOURS = float(os.environ.get("XDOJ_DEADLINE_HOURS", "24"))
+NOTIFY_STATE_FILE = os.environ.get("XDOJ_NOTIFY_STATE_FILE", "notify_state.json")
+
 CONTEST_LIST_API = f"{BASE}/contest/list.do"
 CONTEST_PAGE = f"{BASE}/team/contests.do"
-PROBLEMS_API = f"{BASE}/contest/problems.do"
+PROBLEMS_API = f"{BASE}/team/problems.do"
 
 
 def check_config():
@@ -44,6 +76,173 @@ def check_config():
         print("缺少环境变量：" + "、".join(missing))
         print("请参考 README.md 配置后再运行。")
         sys.exit(1)
+
+
+def load_notify_state():
+    """读取通知去重记录；文件损坏时从空状态开始。"""
+    if not os.path.exists(NOTIFY_STATE_FILE):
+        return {"seen_problems": {}, "deadline_notified": {}}
+
+    try:
+        with open(NOTIFY_STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {"seen_problems": {}, "deadline_notified": {}}
+
+    state.setdefault("seen_problems", {})
+    state.setdefault("deadline_notified", {})
+    return state
+
+
+def save_notify_state(state):
+    """保存通知去重记录。"""
+    with open(NOTIFY_STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def send_serverchan(title, desp):
+    """通过 Server酱发送微信通知。"""
+    if not NOTIFY_KEY:
+        print("未配置 XDOJ_NOTIFY_KEY，跳过发送。")
+        return False
+
+    url = f"https://sctapi.ftqq.com/{NOTIFY_KEY}.send"
+    response = requests.post(
+        url,
+        data={"title": title, "desp": desp},
+        timeout=15,
+    )
+    response.raise_for_status()
+
+    result = response.json()
+    if result.get("code") != 0:
+        print(f"Server酱发送失败：{result}")
+        return False
+
+    print(f"通知已发送：{title}")
+    return True
+
+
+def send_notification(title, desp):
+    """根据配置选择通知渠道。"""
+    if not NOTIFY_ENABLED:
+        return False
+
+    if NOTIFY_PROVIDER == "serverchan":
+        return send_serverchan(title, desp)
+
+    print(f"暂不支持通知渠道：{NOTIFY_PROVIDER}")
+    return False
+
+
+def problem_key(contest_id, problem_id):
+    return f"{contest_id}:{problem_id}"
+
+
+def check_notifications(data, state):
+    """检查新题目和截止提醒，并更新去重状态。"""
+    now = datetime.now()
+    deadline_limit = now + timedelta(hours=DEADLINE_HOURS)
+    changed = False
+
+    current_problem_keys = set()
+
+    for contest in data["contests"]:
+        contest_id = str(contest["id"])
+        end_dt = contest.get("end_dt")
+
+        # 新题目：只提醒当前仍未完成的题目。
+        for problem in contest["undone"]:
+            key = problem_key(contest_id, problem["id"])
+            current_problem_keys.add(key)
+
+            if key in state["seen_problems"]:
+                continue
+
+            title = "【XDOJ 新题目】"
+            desp = (
+                f"竞赛：{contest['title']}\n\n"
+                f"题目：[{problem['id']}] {problem['title']}\n\n"
+                f"截止：{contest['endTime'] or '未知'}\n\n"
+                f"当前未完成：{len(contest['undone'])} 题"
+            )
+
+            if send_notification(title, desp):
+                state["seen_problems"][key] = {
+                    "title": problem["title"],
+                    "first_seen": now.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                changed = True
+
+        # 截止提醒：每个竞赛只提醒一次。
+        if (
+            end_dt
+            and now < end_dt <= deadline_limit
+            and contest_id not in state["deadline_notified"]
+        ):
+            title = "【XDOJ 截止提醒】"
+            problem_lines = "\n".join(
+                f"- [{item['id']}] {item['title']}"
+                for item in contest["undone"]
+            )
+            desp = (
+                f"竞赛：{contest['title']}\n\n"
+                f"截止：{contest['endTime']}\n\n"
+                f"{contest['remainText']}，仍有 {len(contest['undone'])} 题未完成：\n\n"
+                f"{problem_lines}"
+            )
+
+            if send_notification(title, desp):
+                state["deadline_notified"][contest_id] = {
+                    "end_time": contest["endTime"],
+                    "notified_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                changed = True
+
+    # 清理已经不在当前未完成列表中的题目记录，避免状态文件无限增长。
+    stale_keys = set(state["seen_problems"]) - current_problem_keys
+    for key in stale_keys:
+        state["seen_problems"].pop(key, None)
+        changed = True
+
+    if changed:
+        save_notify_state(state)
+
+
+def run_notify(once=False):
+    """持续轮询并发送通知。"""
+    check_config()
+
+    if not NOTIFY_ENABLED:
+        print("通知功能未开启，请设置 XDOJ_NOTIFY_ENABLED=true。")
+        return
+
+    if NOTIFY_PROVIDER != "serverchan":
+        print(f"当前仅支持 serverchan，收到的配置为：{NOTIFY_PROVIDER}")
+        return
+
+    if not NOTIFY_KEY:
+        print("缺少 XDOJ_NOTIFY_KEY。")
+        return
+
+    print(
+        f"通知监测已启动：每 {CHECK_INTERVAL} 秒检查一次，"
+        f"截止前 {DEADLINE_HOURS:g} 小时提醒。"
+    )
+
+    while True:
+        try:
+            data = build_todo_data()
+            state = load_notify_state()
+            check_notifications(data, state)
+            print(f"检查完成：{data['generatedAt']}")
+        except Exception as error:
+            print(f"本轮检查失败：{error}")
+
+        if once:
+            return
+
+        time.sleep(CHECK_INTERVAL)
 
 
 def make_session():
@@ -627,7 +826,9 @@ def run_server():
 
 
 def main():
-    if "--check" in sys.argv:
+    if "--notify" in sys.argv:
+        run_notify(once="--once" in sys.argv)
+    elif "--check" in sys.argv:
         run_cli()
     else:
         run_server()
